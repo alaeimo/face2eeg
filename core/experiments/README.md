@@ -7,15 +7,16 @@ in the paper. Each runner takes a subject id and a channel name and
 returns a pickle-ready payload. No plotting, no figures — those live in
 `face2eeg.core.plotting` and the analysis notebooks.
 
-Three runners are exposed:
+Four runners are exposed:
 
 | Runner                     | Trains? | Needs GPU? | Purpose                                                  |
 |----------------------------|---------|------------|----------------------------------------------------------|
 | `run_kfold_pipeline`       | Yes     | Yes (or CPU) | Main video → EEG model (PhysNet-3DCNN-ED)             |
 | `run_eog_regression`       | Yes     | No         | Linear-regression baseline from EOG → EEG                |
+| `run_shuffled_eog_regression` | Yes  | No         | Shuffled-pairing EOG → EEG regression control            |
 | `run_trivial_baselines`    | No      | No         | Floor references: zero, train-mean, train-mean waveform  |
 
-All three use **exactly the same GroupKFold splits**, produced by
+All four use **exactly the same GroupKFold splits**, produced by
 `face2eeg.core.data.get_cv_splits`. This guarantees that:
 
 - the same trial appears in the test fold of every runner;
@@ -23,6 +24,10 @@ All three use **exactly the same GroupKFold splits**, produced by
   physical trial;
 - paired statistical comparisons at the trial level (see
   `face2eeg.core.stats`) are valid without any realignment.
+
+For the shuffled EOG control, the original EEG target trial ordering
+is preserved, while EOG source trials are independently permuted within
+the training and test partitions.
 
 ---
 
@@ -44,11 +49,15 @@ All three use **exactly the same GroupKFold splits**, produced by
 2. **No data leakage.** The scaler is always fit on the training
    trials of the current fold only, and the same fitted scaler is then
    applied to the test trials.
-3. **Schema parity.** All three runners produce pickles that load
-   through `face2eeg.core.results.load_experiment_result`. Differences
-   are confined to extra keys inside each fold dict.
+3. **Schema parity.** The video, matched EOG, and shuffled EOG runners
+   produce pickles that load through
+   `face2eeg.core.results.load_experiment_result`. Differences
+   are confined to extra keys inside each fold dict. The trivial-baseline
+   runner returns its results as a dictionary without writing a pickle.
 4. **Reproducibility.** Every stochastic operation takes an explicit
-   seed. `run_kfold_pipeline` enforces this for null-model shuffling.
+   seed. `run_kfold_pipeline` enforces this for null-model shuffling,
+   and `run_shuffled_eog_regression` uses separate seeds for its
+   training and test permutations.
 5. **Separation from plotting and statistics.** Runners return raw
    arrays and metadata; downstream modules do everything else.
 
@@ -165,7 +174,7 @@ fold_result = eog_regression_fold(
 
 **Model:** per-sample linear regression
 
-```
+```python
 Fz(t) ≈ β0 + β1 · hEOG(t) + β2 · vEOG(t)
 ```
 
@@ -240,6 +249,123 @@ been processed.
 
 ---
 
+### `eog_shuffled.py` — `run_shuffled_eog_regression` and `eog_shuffled_regression_fold`
+
+The shuffled-pairing EOG→EEG linear-regression control.
+Torch-free.
+
+This experiment breaks the trial-level correspondence between the
+joint hEOG/vEOG predictors and the original EEG target trials.
+The EEG target ordering remains unchanged; only the EOG source-trial
+assignments are permuted.
+
+#### `make_derangement` (permutation utility)
+
+`make_derangement(n, seed)` generates a reproducible permutation
+without fixed points. It checks that the result is a valid permutation
+and that no trial is paired with itself.
+
+#### `eog_shuffled_regression_fold` (one fold)
+
+For each fold:
+
+1. Generate a derangement of the 32 training trials.
+2. Generate an independent derangement of the 8 held-out trials.
+3. Map the local permutation positions to the original trial indices.
+4. Keep the original EEG target-trial ordering unchanged.
+5. Fit the EOG and EEG `StandardScaler` objects using the original
+   training EOG and EEG trial sets, respectively.
+6. Fit `sklearn.linear_model.LinearRegression` using the shuffled
+   training EOG signals and original training EEG targets.
+7. Predict the original held-out EEG targets using the shuffled
+   held-out EOG signals.
+
+The model is:
+
+```python
+EEG_target(t) ≈ β0 + β1 · hEOG_source(t) + β2 · vEOG_source(t)
+```
+
+**Preprocessing:**
+
+- Source data: DEAP preprocessed Python `.dat` arrays.
+- EOG references: hEOG and vEOG.
+- EOG band-pass range: 4–45 Hz.
+- Filter: fourth-order Butterworth, forward-backward zero-phase
+  filtering (`filtfilt`).
+- EOG and EEG standardization: separate `StandardScaler` objects
+  fitted using training trials only.
+
+Because the derangements use every trial in their respective
+partitions exactly once, the original EOG and EEG training trial
+sets remain unchanged; only their pairings differ.
+
+#### `run_shuffled_eog_regression` (full CV)
+
+Runs the shuffled EOG regression across all GroupKFold folds.
+
+The default configuration is:
+
+| Parameter | Value |
+|-----------|-------|
+| Trials per participant | 40 |
+| Number of folds | 5 |
+| Training trials per fold | 32 |
+| Held-out trials per fold | 8 |
+| Trial duration | 60 seconds |
+| Sampling frequency | 128 Hz |
+| Samples per trial | 7680 |
+| EOG references | hEOG and vEOG |
+| EOG filter range | 4–45 Hz |
+| Base random seed | 1338 |
+
+Training and held-out derangements use separate deterministic seeds:
+
+```python
+train_seed = shuffle_seed + fold_idx
+test_seed  = shuffle_seed + 1000 + fold_idx
+```
+
+A non-negative integer `shuffle_seed` is required.
+
+The runner verifies that the held-out folds cover all trials and
+that training and test partitions are disjoint.
+
+**Saved output:**
+
+One pickle is written per participant and EEG channel:
+
+```text
+sub{XX}_ch{CH}.pkl
+```
+
+A JSON summary is also written and updated:
+
+```text
+EOG_Shuffled_summary.json
+```
+
+The saved fold information includes:
+
+- Original held-out EEG targets and predictions.
+- Original training and test trial indices.
+- Training and held-out EOG source-trial assignments.
+- Training and held-out permutations.
+- Training and testing random seeds.
+- Regression coefficients and intercept.
+- EOG and EEG scaler parameters.
+
+The experiment configuration additionally records the regression
+method, EOG references, filter settings, cross-validation settings,
+sampling rate, and random-seed scheme.
+
+**Important:** this runner generates predictions and stores their
+associated metadata. It does not calculate evaluation metrics.
+Statistical evaluation is performed separately in the analysis
+workflow.
+
+---
+
 ### `trivial_baselines.py` — `run_trivial_baselines`
 
 The floor references for Reviewer 2, Comment 2. Torch-free. No model is
@@ -289,9 +415,9 @@ the model has not learned anything beyond a constant.
 
 ## Pickle schemas
 
-All runners produce a pickle with the same top-level structure:
+All runners that save prediction pickles use the same top-level structure:
 
-```
+```python
 {
     'subject':     int,
     'channel':     str,
@@ -304,25 +430,37 @@ All runners produce a pickle with the same top-level structure:
 
 They differ only in what each fold dict contains:
 
-| Key                     | `run_kfold_pipeline` | `run_eog_regression` | `run_trivial_baselines` |
-|-------------------------|:--------------------:|:--------------------:|:-----------------------:|
-| `y_test`                | ✅                   | ✅                   | ✅                      |
-| `y_pred`                | ✅                   | ✅                   | —                       |
-| `trials`                | ✅                   | ✅                   | ✅                      |
-| `history`               | ✅ (if enabled)      | `None` (placeholder) | —                       |
-| `model_coef`            | —                    | ✅                   | —                       |
-| `model_intercept`       | —                    | ✅                   | —                       |
-| `scaler_X_mean`         | —                    | ✅                   | —                       |
-| `scaler_X_scale`        | —                    | ✅                   | —                       |
-| `scaler_y_mean`         | —                    | ✅                   | —                       |
-| `scaler_y_scale`        | —                    | ✅                   | —                       |
-| `references`            | —                    | ✅                   | —                       |
-| `const_zero`            | —                    | —                    | ✅                      |
-| `const_train_mean`      | —                    | —                    | ✅                      |
-| `mean_waveform`         | —                    | —                    | ✅                      |
-| `y_train_mean`          | —                    | —                    | ✅                      |
+| Key                     | `run_kfold_pipeline` | `run_eog_regression` | `run_shuffled_eog_regression` | `run_trivial_baselines` |
+|-------------------------|:--------------------:|:--------------------:|:-----------------------------:|:-----------------------:|
+| `y_test`                | ✅                   | ✅                   | ✅                            | ✅                      |
+| `y_pred`                | ✅                   | ✅                   | ✅                            | —                       |
+| `trials`                | ✅                   | ✅                   | ✅                            | ✅                      |
+| `history`               | ✅ (if enabled)      | `None` (placeholder) | —                            | —                       |
+| `model_coef`            | —                    | ✅                   | ✅                            | —                       |
+| `model_intercept`       | —                    | ✅                   | ✅                            | —                       |
+| `scaler_X_mean`         | —                    | ✅                   | ✅                            | —                       |
+| `scaler_X_scale`        | —                    | ✅                   | ✅                            | —                       |
+| `scaler_y_mean`         | —                    | ✅                   | ✅                            | —                       |
+| `scaler_y_scale`        | —                    | ✅                   | ✅                            | —                       |
+| `references`            | —                    | ✅                   | —                            | —                       |
+| `train_trials`          | —                    | —                    | ✅                            | —                       |
+| `test_trials`           | —                    | —                    | ✅                            | —                       |
+| `train_eog_source_trials` | —                  | —                    | ✅                            | —                       |
+| `test_eog_source_trials`  | —                  | —                    | ✅                            | —                       |
+| `train_permutation`     | —                    | —                    | ✅                            | —                       |
+| `test_permutation`      | —                    | —                    | ✅                            | —                       |
+| `train_seed`            | —                    | —                    | ✅                            | —                       |
+| `test_seed`             | —                    | —                    | ✅                            | —                       |
+| `const_zero`            | —                    | —                    | —                             | ✅                      |
+| `const_train_mean`      | —                    | —                    | —                             | ✅                      |
+| `mean_waveform`         | —                    | —                    | —                             | ✅                      |
+| `y_train_mean`          | —                    | —                    | —                             | ✅                      |
 
-Because the top-level keys are identical, all three can be loaded with:
+The `references` for the shuffled EOG runner are stored in its
+top-level `config` dictionary rather than in the fold dictionaries.
+
+Because the video and EOG regression results share compatible
+top-level keys, they can be loaded with:
 
 ```python
 from face2eeg.core.results import load_experiment_result
@@ -369,6 +507,25 @@ run_eog_regression(
     channel_name='Fz',
     references=('heog', 'veog'),
     save_dir=EOG_RESULTS_DIR,
+    root_dir=DATA_ROOT,
+)
+```
+
+### Shuffled-pairing EOG control
+
+```python
+from face2eeg.core.experiments import run_shuffled_eog_regression
+
+run_shuffled_eog_regression(
+    subject_id=2,
+    channel_name='Fz',
+    n_points=40,
+    n_splits=5,
+    references=('heog', 'veog'),
+    fs=128.0,
+    shuffle_seed=1338,
+    filter_band=(4.0, 45.0),
+    save_dir=EOG_SHUFFLED_RESULTS_DIR,
     root_dir=DATA_ROOT,
 )
 ```

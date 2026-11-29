@@ -34,7 +34,8 @@ analysis/
 ├── 01_loss_function.ipynb
 ├── 02_segment_lengths.ipynb
 ├── 03_null_models.ipynb
-└── 04_eog_eeg.ipynb
+├── 04_eog_eeg.ipynb
+└── 05_eog_shuffled.ipynb
 ```
 
 Each notebook consumes the pickles of the corresponding experiment
@@ -239,6 +240,149 @@ Then:
 
 ---
 
+### `05_eog_shuffled.ipynb` — EOG mismatched-trial control
+
+**Input.**
+
+- `EOG-Regression/Results/sub{XX}_ch{Fz,Pz,Oz}.pkl`
+  (matched joint hEOG/vEOG regression).
+- `EOG-Shuffled/Results/sub{XX}_ch{Fz,Pz,Oz}.pkl`
+  (shuffled-pairing EOG regression).
+
+**Scope.** 18 subjects, channels Fz/Pz/Oz, references hEOG + vEOG,
+40 trials per participant, 5-fold GroupKFold validation.
+
+Each trial contains a 60-second EEG target (7,680 samples at
+128 Hz). Each fold contains 32 training trials and 8 held-out trials.
+
+**What it does.**
+
+The notebook compares the matched joint EOG regression model with
+a shuffled-pairing EOG regression control. The purpose is to examine
+whether the predictive performance of joint EOG regression depends
+on the correct trial-level correspondence between the hEOG/vEOG
+predictors and the original EEG target trials.
+
+The analysis uses two conditions:
+
+1. **Matched EOG model:** the hEOG and vEOG signals from the original
+   trial are used to predict the corresponding EEG target.
+2. **Shuffled-pairing model, original-target scoring:** hEOG and vEOG
+   signals from a different trial of the same participant are used
+   to predict the original held-out EEG target.
+
+Both conditions use the same participants, EEG channels,
+cross-validation partitions, and original held-out EEG targets.
+
+**What it does, step by step.**
+
+1. Loads the matched EOG-regression and shuffled-pairing EOG-regression
+   pickles for all 18 participants and three EEG channels.
+2. Checks that the expected result files exist for all
+   participant-by-channel combinations: 54 matched EOG files and
+   54 shuffled-pairing EOG files.
+3. Verifies the result metadata, including participant IDs, channel
+   names, trial duration, number of folds, and held-out array shapes.
+4. Checks the shuffled-pairing configuration, including the linear
+   regression estimator, the two EOG references, the 4–45 Hz EOG
+   filtering range, the base random seed, and the no-fixed-point
+   pairing condition.
+5. Audits the cross-validation partitions and stored trial mappings
+   for every participant, channel, and fold:
+   - Training and testing partitions contain 32 and 8 trials,
+     respectively.
+   - Training and testing partitions are disjoint.
+   - Their union covers all 40 original experiment indices.
+   - Training EOG source trials belong to the training partition.
+   - Testing EOG source trials belong to the held-out partition.
+   - Neither training nor testing pairings contain fixed points.
+   - Stored source-trial mappings agree with their corresponding
+     permutations.
+   - Fold-specific random seeds agree with the configured seed
+     scheme.
+6. Verifies that the matched and shuffled-pairing conditions use
+   identical original held-out EEG target trial IDs and target
+   values.
+7. Reconstructs complete trial-level arrays using
+   `ExperimentResult.get_all_trials()` and sorts them by their
+   original EEG target trial indices.
+8. Computes prediction-variability summaries for both conditions,
+   including the standard deviations of predicted and target signals,
+   their prediction-to-target standard-deviation ratios, and counts
+   of constant or near-zero-variance predictions. These are reported
+   as numerical quality-control measures.
+9. Computes trial-level Pearson correlation and RMSE summaries using
+   `summarize_trials`. Within each participant, trial-level
+   correlations are Fisher-z aggregated and back-transformed to
+   obtain participant-level correlation estimates.
+10. Calculates within-participant paired comparisons using
+    `compare_methods_trial_level`, preserving paired held-out trial
+    indices for the matched and shuffled-pairing conditions.
+11. Aggregates participant-level condition estimates and paired
+    effects to the population level, treating the 18 participants
+    as the independent inferential units.
+12. Calculates population-level bootstrap confidence intervals,
+    two-sided sign-flip permutation p-values, Wilcoxon signed-rank
+    p-values, and Cohen's *d_z* for the participant-level effects.
+13. Applies Holm correction separately across the three EEG channels
+    for the correlation and RMSE comparison families.
+14. Renders the population-level paired comparison figure for Fz,
+    Pz, and Oz using `plot_eog_shuffled_pairing_summary`.
+15. Exports the pairing-quality-control, prediction-variability,
+    participant-level performance, within-participant comparison,
+    population-level condition, and population-level effect tables.
+
+**Statistical conventions.**
+
+- Correlations are Fisher-z aggregated across the 40 held-out trials
+  within each participant.
+- Population-level correlation estimates are aggregated on the
+  Fisher-z scale across the 18 participants and back-transformed
+  for presentation.
+- RMSE is aggregated on its native scale.
+- Participant-level bootstrap confidence intervals describe
+  within-participant trial variability.
+- Population-level bootstrap confidence intervals are calculated
+  by resampling participants.
+- Paired comparisons preserve the correspondence between the
+  original held-out EEG target trials in the two conditions.
+- Sign-flip and Wilcoxon tests use participant-level effects for
+  population-level inference.
+- Holm correction is applied separately to the three-channel
+  correlation and RMSE comparison families.
+
+For paired contrasts, the sign convention is:
+
+**Δz(r) = EOG model − shuffled-pairing model**
+
+**ΔRMSE = EOG model − shuffled-pairing model**
+
+Positive Δz(r) and negative ΔRMSE favour the matched EOG model.
+
+**Outputs.**
+
+All outputs are stored under:
+
+`EOG-Shuffled/Results/`
+
+**Analysis tables:**
+
+- `EOG-Shuffled/Results/Analysis-Tables/eog_shuffled_pairing_qc.csv`
+- `.../eog_shuffled_pairing_prediction_qc.csv`
+- `.../eog_shuffled_pairing_subject_performance.csv`
+- `.../eog_shuffled_pairing_within_subject_effects.csv`
+- `.../eog_shuffled_pairing_population_conditions.csv`
+- `.../eog_shuffled_pairing_population_effects.csv`
+
+**Analysis figures:**
+
+- `EOG-Shuffled/Results/Analysis-Figures/eog_shuffled_pairing_null_models_all_channels.pdf`
+
+**Paper.** EOG mismatched-trial control and supplementary analysis
+associated with the joint EOG-regression comparison.
+
+---
+
 ## `helpers.py`
 
 Small utility module imported by every notebook. It has no statistics
@@ -283,9 +427,10 @@ Rules that apply across all notebooks:
 - **Multiple-comparison correction is Holm-Bonferroni within each
   metric family** (all three channels, or all three bands, depending
   on the notebook). BH FDR is available in `stats.py` when needed.
-- **Sign convention is `A − B`.** In every comparison the reference
-  (usually the Proposed model) is A. This is verified explicitly in
-  `04_eog_eeg.ipynb` before the population-level analysis starts.
+- **Sign convention is `A − B`.** The identities of A and B are
+  specified by each analysis. In `04_eog_eeg.ipynb`, contrasts are
+  Video − EOG. In `05_eog_shuffled.ipynb`, contrasts are
+  EOG model − shuffled-pairing model.
 - **Effect size at the population level is Cohen's *d_z* on the 18
   participant-level effects**, not on the 40 correlated trial-level
   differences (see `population_cohens_dz` in `stats.py`).
@@ -316,6 +461,10 @@ DATA_ROOT/Experiments/Cross-Validation/
 │   └── Results/
 │       ├── Analysis-Figures/
 │       └── Analysis-Tables/
+├── EOG-Shuffled/
+│   └── Results/
+│       ├── Analysis-Figures/
+│       └── Analysis-Tables/
 └── Null-Models/
     ├── Analysis-Figures/
     └── Analysis-Tables/
@@ -334,9 +483,12 @@ Tables are written both as CSV (for downstream tooling) and as LaTeX
 2. `02_segment_lengths` — single subject, four conditions
 3. `03_null_models` — depends on `Between-Participant-Variability` and the two null-model folders
 4. `04_eog_eeg` — depends on `Between-Participant-Variability`, `Channel-Specificity`, and `EOG-Regression`
+5. `05_eog_shuffled` — depends on the matched EOG-regression results and the shuffled-pairing EOG results produced by `training/07_eog_shuffled.ipynb`
 
 Notebooks 3 and 4 both require the outputs of the training notebooks
-listed in `training/README.md`.
+listed in `training/README.md`. Notebook 6 additionally requires
+the matched and shuffled EOG regression result files for all
+18 participants and three target channels.
 
 The notebooks are idempotent in the sense that re-running them
 regenerates their figures and tables from the same pickles. They do
@@ -352,3 +504,4 @@ not mutate the pickles.
 - [`../face2eeg/core/plotting.py`](../face2eeg/core/plotting.py) — every figure function called here
 - [`../face2eeg/core/results.py`](../face2eeg/core/results.py) — `ExperimentResult` container and loaders
 - [`../face2eeg/core/coupling.py`](../face2eeg/core/coupling.py) — signal-level EEG-EOG coupling used in notebook 04
+- [`../face2eeg/core/experiments/eog_shuffled.py`](../face2eeg/core/experiments/eog_shuffled.py) — shuffled-pairing EOG regression implementation used to generate the inputs for notebook 06
